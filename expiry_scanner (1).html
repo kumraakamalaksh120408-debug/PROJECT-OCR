@@ -1,0 +1,358 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Smart Expiry Date Scanner</title>
+<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
+<style>
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body {
+    margin: 0; min-height: 100vh; color: #eef3ff;
+    font-family: system-ui, Segoe UI, Roboto, Arial, sans-serif;
+    background:
+      radial-gradient(circle at 12% 15%, rgba(56,189,248,.35), transparent 40%),
+      radial-gradient(circle at 88% 20%, rgba(168,85,247,.35), transparent 42%),
+      radial-gradient(circle at 50% 100%, rgba(16,185,129,.28), transparent 50%),
+      #0b1026;
+    background-attachment: fixed;
+  }
+  body::before { /* faint grid */
+    content: ""; position: fixed; inset: 0; z-index: -1;
+    background-image:
+      linear-gradient(rgba(255,255,255,.05) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(255,255,255,.05) 1px, transparent 1px);
+    background-size: 38px 38px;
+  }
+  main { max-width: 620px; margin: auto; padding: 24px 16px 40px; }
+  h1 { text-align: center; margin: 0 0 6px; font-size: clamp(22px, 6vw, 32px); }
+  .tag { text-align: center; color: #b7c4e8; margin: 0 0 20px; font-size: 14px; }
+  .card {
+    background: rgba(255,255,255,.08); border: 1px solid rgba(255,255,255,.15);
+    border-radius: 20px; padding: 16px; margin-bottom: 16px; backdrop-filter: blur(12px);
+  }
+  .videoBox { position: relative; aspect-ratio: 4/3; background: #05070f; border-radius: 14px; overflow: hidden; }
+  video { width: 100%; height: 100%; object-fit: cover; }
+  .guide { position: absolute; left: 10%; top: 30%; width: 80%; height: 40%;
+    border: 3px dashed #67e8f9; border-radius: 12px; box-shadow: 0 0 0 999px rgba(0,0,0,.35); }
+  .status { text-align: center; font-size: 14px; color: #cbd7f5; margin: 12px 0 0; }
+  .output { text-align: center; padding: 26px 16px; transition: background .3s; }
+  .verdict { font-size: clamp(30px, 9vw, 46px); font-weight: 800; }
+  .date { margin-top: 8px; font-size: 18px; }
+  .output.safe { background: linear-gradient(135deg, #059669, #10b981); }
+  .output.expired { background: linear-gradient(135deg, #b91c1c, #ef4444); }
+  .actions { display: flex; gap: 10px; flex-wrap: wrap; justify-content: center; margin-top: 12px; }
+  button { border: 0; border-radius: 12px; padding: 12px 18px; font: inherit; font-weight: 700;
+    cursor: pointer; color: #06121f; background: #67e8f9; }
+  button.alt { background: #e5e9f5; }
+  input { font: inherit; padding: 10px; border-radius: 10px; border: 0; width: 180px; }
+  details { font-size: 14px; color: #cbd7f5; }
+  summary { cursor: pointer; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Smart Expiry Date Scanner</h1>
+  <p class="tag">Hold the date (DD-MM-YY) inside the box. It checks automatically.</p>
+
+  <section class="card">
+    <div class="videoBox">
+      <video id="video" autoplay muted playsinline></video>
+      <div class="guide"></div>
+    </div>
+    <p class="status" id="status">Starting camera...</p>
+    <p class="status">Camera sees: <span id="seen">-</span></p>
+    <div class="actions">
+      <button id="capture">📷 Capture now</button>
+      <button id="scan" class="alt">Scan again</button>
+      <button id="upload" class="alt">Upload photo</button>
+      <input id="file" type="file" accept="image/*" hidden>
+      <button id="arduino" class="alt">Connect Arduino</button>
+    </div>
+  </section>
+
+  <section class="card output" id="output" aria-live="polite">
+    <div class="verdict" id="verdict">Waiting...</div>
+    <div class="date" id="dateText">No date read yet</div>
+    <div class="actions"><button id="confirm" class="alt" hidden>Date is correct, check it</button></div>
+  </section>
+
+  <details class="card">
+    <summary>Camera can't read it? Type the date</summary>
+    <div class="actions">
+      <input id="manual" placeholder="DD-MM-YY" inputmode="numeric">
+      <button id="check">Check</button>
+    </div>
+  </details>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const video = $('video');
+let worker = null, writer = null, lastCommand = null;
+let scanId = 0; // changes whenever a new scan starts or the current one stops
+
+// ---------- Date reading ----------
+const MONTHS = ['JAN','FEB','MAR','APR','MAY','JUN','JUL','AUG','SEP','OCT','NOV','DEC'];
+
+function makeDate(y, m, d) {
+  if (y < 100) y += 2000;
+  const dt = new Date(y, m - 1, d);
+  return dt.getFullYear() === y && dt.getMonth() === m - 1 && dt.getDate() === d ? dt : null;
+}
+
+function findExpiry(text) {
+  // OCR often mixes letters and digits, so fix them only in words that contain a digit
+  const s = text.toUpperCase()
+    .replace(/[—–_~]/g, '-')
+    .replace(/[A-Z0-9|]*\d[A-Z0-9|]*/g, w => /JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC|EXP|MFG|MFD/.test(w) ? w
+      : w.replace(/[OQD]/g, '0').replace(/[IL|]/g, '1').replace(/Z/g, '2').replace(/S/g, '5').replace(/B/g, '8'));
+  const found = [];
+  // DD-MM-YY or DD-MM-YYYY (also / . or space)
+  for (const m of s.matchAll(/(?<!\d)(\d{1,2}) ?([-\/. ]) ?(\d{1,2}) ?\2 ?(\d{4}|\d{2})(?!\d)/g))
+    found.push({ date: makeDate(+m[4], +m[3], +m[1]), index: m.index });
+  // DD MON YY, e.g. 05 JAN 27
+  for (const m of s.matchAll(/(?<!\d)(\d{1,2})[-\/. ]*(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)[A-Z]*[-\/. ]*(\d{4}|\d{2})(?!\d)/g))
+    found.push({ date: makeDate(+m[3], MONTHS.indexOf(m[2]) + 1, +m[1]), index: m.index });
+
+  const valid = found.filter(f => f.date);
+  if (!valid.length) return null;
+  // A single date marked MFG / packed is not an expiry date
+  if (valid.length === 1) {
+    const before = s.slice(Math.max(0, valid[0].index - 20), valid[0].index);
+    if (/(MFG|MFD|MANUF|PKD|PACKED)/.test(before) && !/(EXP|USE BY|BEST BEFORE)/.test(before)) return null;
+  }
+  // With MFG and EXP both printed, expiry is the later date
+  return valid.reduce((a, b) => (b.date > a.date ? b : a)).date;
+}
+
+// ---------- Output ----------
+const format = d => [d.getDate(), d.getMonth() + 1]
+  .map(n => String(n).padStart(2, '0')).join('-') + '-' + d.getFullYear();
+
+function clearOutput() {
+  lastCommand = null;
+  $('confirm').hidden = true;
+  $('output').className = 'card output';
+  $('verdict').textContent = 'Waiting...';
+  $('dateText').textContent = 'No date read yet';
+}
+
+function showResult(date) {
+  $('confirm').hidden = true;
+  const today = new Date(); today.setHours(0, 0, 0, 0);
+  const expired = date < today; // still valid on the printed day
+  lastCommand = expired ? 'EXPIRED' : 'SAFE';
+  $('output').className = 'card output ' + (expired ? 'expired' : 'safe');
+  $('verdict').textContent = expired ? '❌ EXPIRED' : '✅ NOT EXPIRED';
+  $('dateText').textContent = 'Expiry date: ' + format(date);
+  send();
+}
+
+// ---------- Camera and auto scan ----------
+function grabBox() {
+  // Crop exactly the dashed box (the preview is 4:3 with object-fit: cover)
+  const vw = video.videoWidth, vh = video.videoHeight;
+  const w = Math.min(vw, vh * 4 / 3), h = w * 3 / 4;
+  return crop(video, (vw - w) / 2 + w * 0.1, (vh - h) / 2 + h * 0.3, w * 0.8, h * 0.4);
+}
+
+function crop(source, x, y, w, h) {
+  const c = document.createElement('canvas');
+  c.width = 1200;
+  c.height = Math.round(1200 * h / w);
+  c.getContext('2d').drawImage(source, x, y, w, h, 0, 0, c.width, c.height);
+  return c;
+}
+
+// Make black text on white. Each pixel is compared with its neighbourhood,
+// so shadows and shine matter less. blur joins the dots of dot-printed dates.
+function clean(src, blur, invert) {
+  const c = document.createElement('canvas');
+  const w = c.width = src.width, h = c.height = src.height;
+  const ctx = c.getContext('2d', { willReadFrequently: true });
+  ctx.filter = 'grayscale(1) blur(' + blur + 'px)';
+  ctx.drawImage(src, 0, 0);
+  const img = ctx.getImageData(0, 0, w, h), p = img.data;
+  const sum = new Float64Array((w + 1) * (h + 1));
+  for (let y = 0; y < h; y++)
+    for (let x = 0, row = 0; x < w; x++) {
+      row += p[(y * w + x) * 4];
+      sum[(y + 1) * (w + 1) + x + 1] = sum[y * (w + 1) + x + 1] + row;
+    }
+  for (let y = 0; y < h; y++)
+    for (let x = 0; x < w; x++) {
+      const x1 = Math.max(0, x - 30), x2 = Math.min(w, x + 31);
+      const y1 = Math.max(0, y - 30), y2 = Math.min(h, y + 31);
+      const mean = (sum[y2 * (w + 1) + x2] - sum[y1 * (w + 1) + x2]
+                  - sum[y2 * (w + 1) + x1] + sum[y1 * (w + 1) + x1]) / ((x2 - x1) * (y2 - y1));
+      const i = (y * w + x) * 4;
+      const dark = invert ? p[i] > mean + 15 : p[i] < mean - 15;
+      p[i] = p[i + 1] = p[i + 2] = dark ? 0 : 255;
+      p[i + 3] = 255;
+    }
+  ctx.putImageData(img, 0, 0);
+  return c;
+}
+
+// Different ways of looking at the same picture
+const MODES = [
+  img => img,
+  img => clean(img, 1, false),
+  img => clean(img, 3, false),
+  img => clean(img, 1, true)   // light text on a dark pack
+];
+
+async function readDate(image, mode) {
+  const { data } = await worker.recognize(MODES[mode](image));
+  $('seen').textContent = data.text.replace(/\s+/g, ' ').trim().slice(0, 80) || 'no text';
+  return findExpiry(data.text);
+}
+
+async function loadReader() {
+  if (worker) return;
+  $('status').textContent = 'Loading text reader (needs internet)...';
+  const w = await Tesseract.createWorker('eng');
+  await w.setParameters({ tessedit_pageseg_mode: '11' }); // find text anywhere
+  worker = w;
+}
+
+async function openCamera() {
+  if (video.srcObject) return true;
+  try {
+    video.srcObject = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: 'environment', width: { ideal: 1920 }, height: { ideal: 1080 } } });
+    await video.play();
+    return true;
+  } catch (e) {
+    video.srcObject = null;
+    $('status').textContent = 'Camera not opened: allow permission, then press Scan again.';
+    return false;
+  }
+}
+
+// A date that was read only once: let the person confirm it
+function askConfirm(date) {
+  $('verdict').textContent = 'Check the date';
+  $('dateText').textContent = 'I read ' + format(date) + '. Does it match the pack?';
+  $('confirm').hidden = false;
+  $('confirm').onclick = () => { showResult(date); $('status').textContent = 'Done.'; };
+}
+
+function finishUnsure(best) {
+  if (best) { askConfirm(best); $('status').textContent = 'Not fully sure of the date.'; }
+  else $('status').textContent = 'No date found. Move closer, use good light, press Capture now or type it below.';
+}
+
+// Auto scan: accept a date once it has been read twice (not necessarily in a row)
+async function startScan() {
+  const id = ++scanId;
+  clearOutput();
+  if (!await openCamera()) return;
+  try {
+    await loadReader();
+    const count = new Map();
+    let latest = 0;
+    for (let i = 0; i < 16 && id === scanId; i++) {
+      $('status').textContent = 'Scanning... hold still (' + (i + 1) + '/16)';
+      if (video.videoWidth) {
+        const date = await readDate(grabBox(), i % MODES.length);
+        if (id !== scanId) return;
+        if (date) {
+          const t = date.getTime();
+          count.set(t, (count.get(t) || 0) + 1);
+          latest = Math.max(latest, t);
+          if (count.get(latest) >= 2) {
+            $('status').textContent = 'Done. Press Scan again for the next product.';
+            showResult(new Date(latest));
+            return;
+          }
+        }
+      }
+      await new Promise(r => setTimeout(r, 200));
+    }
+    if (id === scanId) finishUnsure(latest ? new Date(latest) : null);
+  } catch (e) {
+    $('status').textContent = 'Text reader error: check internet and press Scan again.';
+  }
+}
+
+// One picture (from Capture or Upload), read in every mode
+async function readPicture(picture) {
+  const id = ++scanId;
+  clearOutput();
+  try {
+    await loadReader();
+    const dates = [];
+    for (let i = 0; i < MODES.length; i++) {
+      $('status').textContent = 'Reading picture (' + (i + 1) + '/' + MODES.length + ')...';
+      const date = await readDate(picture, i);
+      if (id !== scanId) return;
+      if (date) dates.push(date.getTime());
+    }
+    const latest = dates.length ? Math.max(...dates) : 0;
+    if (dates.filter(t => t === latest).length >= 2) {
+      showResult(new Date(latest));
+      $('status').textContent = 'Done.';
+    } else finishUnsure(latest ? new Date(latest) : null);
+  } catch (e) {
+    $('status').textContent = 'Could not read the picture. Check internet and try again.';
+  }
+}
+
+// ---------- Arduino ----------
+async function send() {
+  if (!writer || !lastCommand) return;
+  try {
+    await writer.write(new TextEncoder().encode(lastCommand + '\n'));
+  } catch (e) {
+    writer = null;
+    $('arduino').textContent = 'Reconnect Arduino';
+    $('status').textContent = 'Arduino disconnected. Unplug, plug in and reload the page.';
+  }
+}
+
+$('arduino').addEventListener('click', async () => {
+  if (writer) return;
+  if (!navigator.serial) { $('status').textContent = 'Use Chrome or Edge on a laptop for Arduino.'; return; }
+  try {
+    const port = await navigator.serial.requestPort();
+    await port.open({ baudRate: 9600 });
+    writer = port.writable.getWriter();
+    $('arduino').textContent = 'Arduino connected ✔';
+    setTimeout(send, 2000); // Arduino restarts when the port opens
+  } catch (e) {
+    $('status').textContent = 'Arduino not connected. Close the Serial Monitor and try again.';
+  }
+});
+
+$('scan').addEventListener('click', startScan);
+$('capture').addEventListener('click', async () => {
+  scanId++;
+  if (await openCamera() && video.videoWidth) readPicture(grabBox());
+});
+$('upload').addEventListener('click', () => $('file').click());
+$('file').addEventListener('change', async () => {
+  const file = $('file').files[0];
+  if (!file) return;
+  scanId++;
+  try {
+    const img = await createImageBitmap(file);
+    readPicture(crop(img, 0, 0, img.width, img.height));
+  } catch (e) {
+    $('status').textContent = 'That file is not a readable picture.';
+  }
+  $('file').value = '';
+});
+$('check').addEventListener('click', () => {
+  const date = findExpiry($('manual').value.trim());
+  scanId++; // stop auto scan so it does not overwrite this
+  if (date) { showResult(date); $('status').textContent = 'Checked typed date.'; }
+  else { clearOutput(); $('status').textContent = 'Type a real date as DD-MM-YY.'; }
+});
+
+startScan();
+</script>
+</body>
+</html>
